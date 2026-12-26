@@ -16,7 +16,10 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -32,7 +35,9 @@ jobs:
           key: pv-local-ios-7.1.6-1
 
       - name: Build FFmpeg (iphoneos)
-        run: bash AlbumTests/media.sh iphoneos
+        run: |
+          mkdir -p build/logs
+          bash AlbumTests/media.sh iphoneos 2>&1 | tee build/logs/ffmpeg.log
 
       - name: Checkout Theos
         uses: actions/checkout@v4
@@ -43,17 +48,30 @@ jobs:
           persist-credentials: false
           path: build/theos
 
-      - name: Build dylibs
+      - name: Install build tools
+        run: brew install ldid make
+
+      - name: Show Xcode and SDK
         run: |
-          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build ZaloTweak
+        run: |
+          gmake -C ZaloTweak -j3 THEOS="$PWD/build/theos" FINALPACKAGE=1 messages=yes \
+            TARGET_CODESIGN=/usr/bin/codesign \
+            TARGET_CODESIGN_FLAGS="--force --sign - --timestamp=none" 2>&1 | tee build/logs/tweak.log
+
+      - name: Build ZaloCompat
+        run: |
+          gmake -C ZaloCompat -j3 THEOS="$PWD/build/theos" FINALPACKAGE=1 messages=yes \
+            TARGET_CODESIGN=/usr/bin/codesign \
+            TARGET_CODESIGN_FLAGS="--force --sign - --timestamp=none" 2>&1 | tee build/logs/compat.log
+
+      - name: Verify dylibs
+        run: |
           mkdir -p build/out
-          for dir in ZaloTweak ZaloCompat; do
-            make -C "$dir" -j3 THEOS="$PWD/build/theos" FINALPACKAGE=1 \
-              TARGET_CODESIGN=/usr/bin/codesign \
-              TARGET_CODESIGN_FLAGS="--force --sign - --timestamp=none"
-          done
-          cp ZaloTweak/.theos/obj/ZaloPV.dylib build/out/
-          cp ZaloCompat/.theos/obj/ZaloPVCompat.dylib build/out/
+          cp ZaloTweak/.theos/obj/ZaloPV.dylib ZaloCompat/.theos/obj/ZaloPVCompat.dylib build/out/
           cd build/out
           for f in *.dylib; do
             codesign --verify --strict "$f"
@@ -61,10 +79,28 @@ jobs:
           done
           shasum -a 256 *.dylib > SHA256.txt
 
-      - name: Upload artifacts
+      - name: Upload dylibs
         uses: actions/upload-artifact@v4
         with:
           name: zalo-pv-dylibs
           path: build/out/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Show errors on the Summary page
+        if: failure()
+        run: |
+          cat build/logs/*.log build/iphoneos/configure.log build/iphoneos/make.log 2>/dev/null \
+            | grep -iE "error[: ]|\*\*\*|not found|undefined" | head -9 \
+            | while IFS= read -r line; do echo "::error::$line"; done
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/logs/
+            build/iphoneos/*.log
+            build/iphoneos/ffbuild/config.log
+          if-no-files-found: ignore
